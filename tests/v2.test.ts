@@ -325,6 +325,66 @@ describe("token caching", () => {
     });
 });
 
+describe("re-authentication on 401", () => {
+    const token = (access_token: string) => ({
+        access_token, token_type: 'bearer', expires_in: 7200, scope: 'public projects',
+        created_at: Math.floor(Date.now() / 1000),
+    });
+    const res = (status: number) => ({ status, ok: status >= 200 && status < 300, headers: { get: () => null } });
+    const newApi = () => {
+        const api = new Fast42([{ client_id, client_secret }], { retry: { jitter: 0 } });
+        (api as any)._limiterPairs = [{
+            appId: 1,
+            limiter: { schedule: (_opts: any, fn: () => Promise<any>) => fn() },
+            secret: { client_id, client_secret },
+            tokenIndex: 0,
+            jobOptions: {},
+        }];
+        (api as any).storeToken(token('stale-tok'), 0);
+        return api;
+    };
+
+    it("mints a new token and retries the GET with it", async () => {
+        mockedFetch
+            .mockResolvedValueOnce(res(401) as any)
+            .mockResolvedValueOnce({ ok: true, json: async () => token('fresh-tok') } as any)
+            .mockResolvedValueOnce(res(200) as any);
+
+        const result = await newApi().get("/me");
+
+        expect(result.status).toBe(200);
+        expect(mockedFetch).toHaveBeenCalledTimes(3);
+        expect(mockedFetch).toHaveBeenLastCalledWith(
+            "https://api.intra.42.fr/v2/me",
+            expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer fresh-tok' }) }));
+    });
+
+    it("returns the original 401 (does not reject) when the token endpoint refuses the key", async () => {
+        // Regression: the token used to be re-minted lazily inside the retried request, so a dead
+        // key made get()/post() reject with "Error getting access token" instead of returning the 401.
+        mockedFetch
+            .mockResolvedValueOnce(res(401) as any)
+            .mockResolvedValueOnce({ ok: false, status: 401, statusText: 'Unauthorized' } as any);
+
+        const result = await newApi().get("/me");
+
+        expect(result.status).toBe(401);
+        expect(mockedFetch).toHaveBeenCalledTimes(2);
+        expect((newApi() as any)._pendingTokens.size).toBe(0);
+    });
+
+    it("returns the original 401 for writes too", async () => {
+        mockedFetch
+            .mockResolvedValueOnce(res(401) as any)
+            .mockResolvedValueOnce({ ok: false, status: 500, statusText: 'Internal Server Error' } as any);
+
+        const result = await newApi().post("/me", { a: 1 });
+
+        expect(result.status).toBe(401);
+        expect(mockedFetch).toHaveBeenCalledTimes(2);
+    });
+});
+
 describe("postWithUserAccessToken", () => {
     it("uses the caller's token verbatim and keeps it out of the token cache", async () => {
         const api = new Fast42([{ client_id, client_secret }]);
@@ -350,6 +410,146 @@ describe("postWithUserAccessToken", () => {
                 headers: expect.objectContaining({ 'Authorization': 'Bearer user-token' }),
             }));
         expect((api as any)._cache.keys()).toEqual([]);
+    });
+});
+
+describe("download", () => {
+    const token = {
+        access_token: 'cdn-tok',
+        token_type: 'bearer',
+        expires_in: 7200,
+        scope: 'public projects',
+        created_at: Math.floor(Date.now() / 1000),
+    };
+    const schedule = jest.fn((_opts: any, fn: () => Promise<any>) => fn());
+    const newApi = () => {
+        const api = new Fast42([{ client_id, client_secret }], { retry: { jitter: 0, serverErrorBackoff: 0, retryAfterFallback: 0 } });
+        (api as any)._limiterPairs = [{
+            appId: 1,
+            limiter: { schedule },
+            secret: { client_id, client_secret },
+            tokenIndex: 0,
+            jobOptions: {},
+        }];
+        (api as any).storeToken(token, 0);
+        return api;
+    };
+    const fileResponse = (status = 200) => ({ status, ok: status >= 200 && status < 300, headers: { get: () => null } });
+
+    beforeEach(() => schedule.mockClear());
+
+    it("fetches an absolute CDN URL with the API access token as bearer", async () => {
+        mockedFetch.mockResolvedValueOnce(fileResponse() as any);
+
+        const result = await newApi().download("https://cdn.intra.42.fr/users/abc.jpg");
+
+        expect(result.status).toBe(200);
+        expect(mockedFetch).toHaveBeenCalledTimes(1);
+        expect(mockedFetch).toHaveBeenCalledWith(
+            "https://cdn.intra.42.fr/users/abc.jpg",
+            expect.objectContaining({
+                method: 'GET',
+                headers: expect.objectContaining({ Authorization: 'Bearer cdn-tok' }),
+            }));
+    });
+
+    it("resolves a CDN-relative path against the CDN root", async () => {
+        mockedFetch.mockResolvedValueOnce(fileResponse() as any);
+
+        await newApi().download("/users/abc.jpg");
+
+        expect(mockedFetch).toHaveBeenCalledWith(
+            "https://cdn.intra.42.fr/users/abc.jpg",
+            expect.anything());
+    });
+
+    it("refuses to send the access token to any other origin", async () => {
+        const api = newApi();
+
+        await expect(api.download("https://evil.example.com/users/abc.jpg")).rejects.toThrow(/only fetches from https:\/\/cdn.intra.42.fr/);
+        // Plain http would send the bearer token in the clear.
+        await expect(api.download("http://cdn.intra.42.fr/users/abc.jpg")).rejects.toThrow(/only fetches from https:\/\/cdn.intra.42.fr/);
+        // A host that merely starts with the CDN host name is not the CDN either.
+        await expect(api.download("https://cdn.intra.42.fr.example.com/x.jpg")).rejects.toThrow(/only fetches from https:\/\/cdn.intra.42.fr/);
+        expect(mockedFetch).not.toHaveBeenCalled();
+    });
+
+    it("does not go through the API rate limiter", async () => {
+        mockedFetch.mockResolvedValueOnce(fileResponse() as any);
+
+        await newApi().download("/users/abc.jpg");
+
+        expect(schedule).not.toHaveBeenCalled();
+    });
+
+    it("re-authenticates once on a 401 and retries with the new token", async () => {
+        mockedFetch
+            .mockResolvedValueOnce(fileResponse(401) as any)
+            // token refresh
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ ...token, access_token: 'fresh-tok' }) } as any)
+            .mockResolvedValueOnce(fileResponse() as any);
+
+        const result = await newApi().download("/users/abc.jpg");
+
+        expect(result.status).toBe(200);
+        expect(mockedFetch).toHaveBeenCalledTimes(3);
+        expect(mockedFetch).toHaveBeenLastCalledWith(
+            "https://cdn.intra.42.fr/users/abc.jpg",
+            expect.objectContaining({
+                headers: expect.objectContaining({ Authorization: 'Bearer fresh-tok' }),
+            }));
+    });
+
+    it("treats the CDN's 403 bearer challenge like a 401 and re-authenticates once", async () => {
+        // Observed on cdn.intra.42.fr: a bad token yields 403 (not 401) with a WWW-Authenticate challenge.
+        const challenge = 'Bearer realm="42 API", error="invalid_token", error_description="The access token expired"';
+        const forbidden = { status: 403, ok: false, headers: { get: (h: string) => (h.toLowerCase() === 'www-authenticate' ? challenge : null) } };
+        mockedFetch
+            .mockResolvedValueOnce(forbidden as any)
+            // token refresh
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ ...token, access_token: 'fresh-tok' }) } as any)
+            .mockResolvedValueOnce(fileResponse() as any);
+
+        const result = await newApi().download("/users/abc.jpg");
+
+        expect(result.status).toBe(200);
+        expect(mockedFetch).toHaveBeenCalledTimes(3);
+        expect(mockedFetch).toHaveBeenLastCalledWith(
+            "https://cdn.intra.42.fr/users/abc.jpg",
+            expect.objectContaining({
+                headers: expect.objectContaining({ Authorization: 'Bearer fresh-tok' }),
+            }));
+    });
+
+    it("returns the original 403 when re-authentication fails, instead of rejecting", async () => {
+        const challenge = 'Bearer realm="42 API", error="invalid_token"';
+        const forbidden = { status: 403, ok: false, headers: { get: (h: string) => (h.toLowerCase() === 'www-authenticate' ? challenge : null) } };
+        mockedFetch
+            .mockResolvedValueOnce(forbidden as any)
+            // token refresh fails: dead key
+            .mockResolvedValueOnce({ ok: false, status: 401, statusText: 'Unauthorized' } as any);
+
+        const result = await newApi().download("/users/abc.jpg");
+
+        expect(result.status).toBe(403);
+        expect(mockedFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not re-authenticate on a plain 403 without a bearer challenge", async () => {
+        mockedFetch.mockResolvedValueOnce(fileResponse(403) as any);
+
+        const result = await newApi().download("/users/abc.jpg");
+
+        expect(result.status).toBe(403);
+        expect(mockedFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects when Fast42 is not initialized", async () => {
+        const api = new Fast42([{ client_id, client_secret }]);
+        jest.spyOn(console, 'error').mockImplementationOnce(() => {});
+
+        await expect(api.download("/users/abc.jpg")).rejects.toThrow(/not initialized/);
+        expect(mockedFetch).not.toHaveBeenCalled();
     });
 });
 
