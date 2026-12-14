@@ -1,3 +1,10 @@
+## [3.2.1](https://github.com/codam-coding-college/Fast42-ts/compare/v3.2.0...v3.2.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **deps:** update cross-spawn to 7.1.0 ([efe2e03](https://github.com/codam-coding-college/Fast42-ts/commit/efe2e03a4c81505a29b9368da7e76efd7caa6408))
+
 # [3.2.0](https://github.com/codam-coding-college/Fast42-ts/compare/v3.1.1...v3.2.0) (2026-11-03)
 
 
